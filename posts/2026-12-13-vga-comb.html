@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The comb in the colour bars: a frame buffer on two chromas</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="../index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="../index.html">posts</a></nav>
+</header>
+
+<h1>The comb in the colour bars</h1>
+<div class="meta">
+  <span class="tag proto">VGA</span><span class="tag">FPGA bring-up</span><span class="tag">NuttX</span><span class="tag">SRAM FIFO</span>
+  2026-12-11 to 2026-12-13
+</div>
+
+<p class="lede">
+Two chromas make a 160 x 120 picture on a VGA monitor from a frame buffer in PSRAM: one runs the
+line, one counts them, and the 2 KB SRAM FIFO between them shows every line four times. The
+simulation had been pixel-exact for two months. On the board the sync was perfect on the first
+try and the colour bars came out with their edges interleaved like comb teeth. Three days, two
+retracted conclusions, one processor bug and one RTL change later, the same board runs a
+double-buffered animation at 59.9 frames a second with its console riding in the vertical
+blanking.
+</p>
+
+<h2>How the picture is made</h2>
+<p>
+The pixel shard pops one byte of FIFO B every nine clocks into its comm register, whose six low
+bits sit on the six colour pins of the Tiny VGA PMOD: 160 bytes of picture, then the front porch,
+hsync and the back porch, 212 units of nine clocks for a 31.45 kHz line at 60 MHz. The line shard
+counts 480 of those and makes the vertical blanking with vsync. A source line is shown four
+times, which is where the FIFO earns its keep: on the first three showings every popped byte is
+pushed back in behind the rest, on the fourth the pops consume. As the fourth begins, the line
+shard raises its interrupt and the next source line is copied in by the TX DMA from the frame
+buffer, landing behind the line going out.
+</p>
+<p>
+That copy has 2295 clocks from the request to the moment the next line's first showing starts
+popping. NuttX's critical sections can be longer than that, so the request is served by a handler
+that sits above the operating system: with <code>CONFIG_TINYQV_HIPRI_IRQ</code> a critical section
+masks NuttX's interrupts in <code>mie</code> instead of clearing the global enable, and the
+PRISM's interrupt is taken within a few hundred clocks whatever NuttX is doing. The handler is
+assembly that saves two registers in fixed words below the hardwired global pointer, starts the
+DMA copy and returns with <code>mret</code>. On top of that sits NuttX's standard frame buffer
+driver, <code>/dev/fb0</code>, one byte per pixel.
+</p>
+
+<h2>The instruments</h2>
+<div class="card note">
+<div class="k">A checker in the FPGA top</div>
+<code>vga_check.v</code> watches the eight output pins: per frame, the shortest and longest hsync
+period in clocks, the line count, the sum of the six-bit colour over every clock, a 16-bit
+signature of the colour at every clock, and counters of frames and of frames whose signature
+changed. It is read over the Ethernet bridge, so it works while the USB serial port is closed,
+which matters on a board where opening that port resets the design.
+</div>
+<div class="card note">
+<div class="k">Pictures with known sums</div>
+All white; a per-row gradient; column bars; one white column swept across all 160 positions; one
+white row swept down all 120. A uniform row hides any error that moves bytes within a line. A
+single column exposes it.
+</div>
+<div class="card note">
+<div class="k">The operating system in the simulator</div>
+A standalone Icarus bench runs the chip RTL with behavioural SRAM and QSPI models, decodes the
+console, types commands, traces interrupts and captures every line of the output pins as run
+lengths. It is slow, and it was the instrument that found the bug.
+</div>
+
+<h2>Day one: the sync is right and <code>ps</code> hangs the board</h2>
+<p>
+1908 clocks per line, 525 lines, steady at boot and under load. Then any <code>ps</code> froze
+the board. The RTL simulation found it in the processor, not the display: TinyQV accepts an
+interrupt during the first write of a multi-register store (the Zilsd <code>sw2</code>), leaves
+its continuation flag set and sits at address 8 forever. NuttX was built without Zilsd, but the
+toolchain's libgcc 64-bit divide was not, and <code>ps</code> divides. The workaround is the
+port's own 64-bit divide, no double floats, and a check on every image that no paired load or
+store survived in it. A core fix came in two versions: the first, adding "not stalled" to the
+interrupt-accept condition, was too broad and left a plain nsh image mute after its banner;
+the second accepts no interrupt only while a load or store is actually in progress, and runs a
+reproducer of 2,000,000 clocks and 5,429 interrupts without a hang, at RTL and on the hardened
+netlist. The chip's own copy of the core keeps that fix.
+</p>
+
+<h2>The comb</h2>
+<p>
+Colour bars: sum 18,599,220 of an expected 22,403,304, 83 %. On the monitor the sync was clean
+and the bars interleaved at their edges like comb teeth, the edges slightly slanted. The
+diagnostic pictures narrowed it in an hour:
+</p>
+<table>
+<tr><th>picture</th><th>result</th></tr>
+<tr><td>all white</td><td class="num ok">exact</td></tr>
+<tr><td>per-row gradient</td><td class="num ok">exact</td></tr>
+<tr><td>single white row, swept (111 rows read)</td><td class="num ok">every row 1.000 of expected</td></tr>
+<tr><td>column bars</td><td class="num">97.8 %, 111 per source line short</td></tr>
+<tr><td>single white column, swept</td><td class="num">columns 0 to 32 show 0.25 of expected; later columns 1.0 to 1.75 in steps of 0.25</td></tr>
+<tr><td>frame buffer read back by the CPU</td><td class="num ok">correct</td></tr>
+</table>
+<p>
+Geometry, line sequencing and the frame buffer were right and no byte moved between lines. Within
+a line, the four showings disagreed: early bytes shown once, late bytes more than four times. A
+single white pixel at column 10 appeared once in every row; at column 150 it appeared five to
+nine times, in several places on the screen. Bytes were being duplicated inside FIFO B during the
+replay.
+</p>
+<div class="card warn">
+<div class="k">Retracted: "it is the FPGA's timing"</div>
+The 60 MHz build misses setup by 2.1 ns and every worst path ends at the read and write enables
+of the two FIFO block RAMs, which fit the symptom so well that a 50 MHz build was tried: still
+0.9 ns short, same comb. A 40 MHz build meets timing with 0.38 ns to spare and the bars came out
+at 78 to 82 % and changing from frame to frame. The violations were real and explained nothing.
+</div>
+<div class="card warn">
+<div class="k">Retracted: "the chip's logic is right, the fault is in what differs on the FPGA"</div>
+The same image in RTL simulation was pixel-exact for two frames, and so was a simulation of the
+FPGA's own source configuration (the flop register file, the block-RAM FIFO model). Both runs were
+idle. Reading the FIFO's occupancy from the CPU while the picture ran said why that mattered: a
+healthy FIFO holds exactly 160 bytes through the three replays, and on the board it started at
+160 and lost bytes while the CPU was busy. A ring shorter than a line, popped 160 times, repeats
+its late bytes. The picture seen at idle was the damage done during boot.
+</div>
+<p>
+So the simulation typed <code>ps</code>. Frames 0 to 3 exact; frame 4 breaks at screen line 296,
+source line 65, second showing, and every frame after it stays wrong at the board's 83 %. At the
+break the ring holds bytes 32 to 127, then 0 to 31, then 156 to 159: the DMA copy of line 65 was
+still arriving when its first showing began pushing bytes back, the two interleaved, and 28 bytes
+of the copy were lost. Nothing ever restores the FIFO to exactly one line, so one late copy
+breaks the picture permanently. The DMA's tap pauses in a re-push clock, but its copy engine
+loads the next PSRAM word assuming the previous one has drained; the header of that file states
+the assumption, and the copy was never meant to overlap a showing.
+</p>
+<p>
+What made the copy late, from the event trace around the break: a good request reached the
+handler in 3 clocks, the broken one in 1139. The request arrived while NuttX's exception exit had
+interrupts globally off, 487 clocks of register restores from PSRAM, and at the <code>mret</code>
+the UART transmit interrupt was also pending and has priority by its lower number, so NuttX's
+exception entry ran first and kept interrupts off for another 753. The copy itself always takes
+919 clocks, five 32-byte bursts; the handler always starts it in about 360. Two masked windows
+of the exception path were each a large part of the thousand clocks of slack and together exceeded
+it.
+</p>
+
+<h2>Rewind instead of re-push</h2>
+<p>
+The fix is in the SRAM FIFO: a replayed showing no longer pushes anything. A pop with the replay
+flag high reads the byte and keeps it, the read pointer moves on and the count stays, so the
+writer cannot overwrite it; when the flag falls, the read pointer returns to the oldest byte
+held. Pushes are free at any time and queue behind the line being replayed, so a late copy can
+cost at most a wrong showing and never a lost byte. Twelve frames of the simulation with
+<code>ps</code> typed in the middle: every one sum 22,403,304, identical line for line. On the
+board, the 60 MHz build:
+</p>
+<table>
+<tr><th>check</th><th>result</th></tr>
+<tr><td>colour bars after boot</td><td class="num ok">22,403,304 of 22,403,304; 1908 clocks, 525 lines</td></tr>
+<tr><td>after <code>uname</code>, <code>free</code>, <code>ps</code></td><td class="num ok">same sum and signature, no frame changed</td></tr>
+<tr><td><code>getprime</code> in the background, 6.5 s</td><td class="num ok">0 frames changed</td></tr>
+<tr><td>the dithered picture, under load, 20 s later</td><td class="num ok">17,345,664 of 17,345,664, same signature</td></tr>
+</table>
+<div class="card note">
+<div class="k">The version of the fix is the one that routes</div>
+The first rewind computed its target as "write pointer minus count" and kept a second counter
+beside the first: 421 cells and about 25 new nets through the mouth of the channel between the two
+SRAM macros, where the FIFO's pointers live and its counter does not. That build and a halved
+one both stalled in detailed routing with over two thousand Metal4 shorts where the signed-off
+tile has 27. The structure that routed keeps no arithmetic across the channel: a mark of the read
+pointer on the pointer side, a count of kept bytes on the counter side, two signals between them,
+166 cells. It signed off at a placement density of 58 and was pushed on 2026-12-12 as the new
+candidate, with the gate-level simulation of two frames pixel-exact on the netlist. The lesson
+for the flow: on this tile the global router's overflow said nothing about the failure; the Metal4
+short count in the detailed router's fourth iteration did.
+</div>
+
+<h2>Double buffering and a demo</h2>
+<p>
+With the picture stable, the driver got a second page: 16 DMA slots apart, the handler takes the
+new page when it wraps from a frame's last line, and <code>FBIOPAN_DISPLAY</code> returns when it
+has. <code>vgademo</code> bounces three shaded 16 x 16 balls over a backdrop above a seven-row
+rainbow text scroller, draws each frame in the hidden page and pans. 59.9 frames a second, every
+frame making its flip, 11.9 ms of drawing per frame. The first version drew in 15.3 ms and
+averaged 47.9, frames alternately making and missing the flip; its text band kept four column
+bytes and seven colours in stack arrays, each a PSRAM read. The second backdrop and a wipe between
+them cost a seventh argument on the restore function, which put its loop state on the PSRAM stack
+and halved the rate to 31.6 until it was split into a five-argument row copy.
+</p>
+<p>
+How to verify an animation with a checker that only sums frames: a model. <code>render.py</code>
+computes what every frame displays from the same data and the same rules as the C, and its sum
+of the frame left on screen is compared with the board's.
+</p>
+<table>
+<tr><th>run</th><th>frame on screen</th><th>model</th><th>board</th></tr>
+<tr><td><code>vgademo 900</code>, one backdrop</td><td class="num">899</td><td class="num">454,795</td><td class="num ok">454,795</td></tr>
+<tr><td><code>vgademo 1260</code></td><td class="num">1259, the wipe at line 59</td><td class="num">302,842</td><td class="num ok">302,842</td></tr>
+<tr><td><code>vgademo 1400</code></td><td class="num">1399, second backdrop</td><td class="num">81,939</td><td class="num ok">81,939</td></tr>
+<tr><td><code>vgademo 2600</code></td><td class="num">2599, first backdrop again</td><td class="num">454,595</td><td class="num ok">454,595</td></tr>
+</table>
+<figure>
+  <video controls preload="metadata" playsinline loop muted>
+    <source src="../assets/videos/vgademo_model.mp4" type="video/mp4">
+    Your browser does not play this video; the file is <a href="../assets/videos/vgademo_model.mp4">vgademo_model.mp4</a>.
+  </video>
+  <figcaption>What the board shows, frame by frame: the model's rendering of the full sequence, 2521 frames at 60 a
+  second. Rendered, not captured; the board's frame sums match it at the four points above.</figcaption>
+</figure>
+<p>
+Not measured: the absence of tearing itself. The checker's per-frame sum and signature cannot
+tell a torn frame from a whole one; it follows from where the flip happens, and it is for the eye
+on the monitor, <code>vgademo 900</code> against <code>vgademo 900 single</code>.
+</p>
+
+<h2>The view from outside, and a console in the blanking</h2>
+<p>
+The board's own checker is inside the FPGA. For an independent view the Arty's VGA pins went to
+the Tiny Tapeout demo board's inputs and an RP2350 PIO program sampled them at 18 cycles per pixel,
+line-locked to hsync: hsync 24.5 pixels wide, 212 per line, back porch 18, vsync 2 lines, picture
+on lines 35 to 514 from the start of vsync, the bars exactly 20 pixels each with clean edges, and
+with the demo running the three replays of all 120 source lines identical to the first showing, 0
+of 360 different.
+</p>
+<p>
+The display takes the UART's transmit pin, so with the picture on there was no console. There is
+now: what the serial driver transmits also goes out as one more source line, 160 six-bit pixels
+carrying up to 108 bytes a frame with a sequence number and a check, and the RP2350 decodes it. A
+session of <code>help</code>, <code>ps</code> and <code>vgademo 500 &amp;</code> typed in through
+the demo board: 3501 bytes, identical to the USB console byte for byte, 0 bad and 0 lost lines
+over 1317 frames in 22 s. The line first sat in the front porch under the picture, and a real
+monitor showed it there; it now goes first in the frame, right after vsync, with seven black
+source lines between it and the picture, where the same monitor shows nothing.
+</p>
+
+<h2>Still open</h2>
+<p>
+How late the copy can be under the worst NuttX load, now that lateness costs a showing instead of
+the picture; the line chroma could raise its request at the first showing instead of the fourth
+and triple the margin, with no RTL change. The 60 MHz FPGA build's own timing violations on the
+FIFO enable paths, a separate matter from the chip's signed-off timing. And the picture at the
+chip's 64 MHz, where a ten-clock pixel gives 98 % of the standard width.
+</p>
+
+<h2>What the instruments were each good for</h2>
+<div class="card note">
+<div class="k">Sums and sweeps</div>
+A colour sum per frame said "wrong" in one number; the swept column said "within a line, per
+showing" in one afternoon; the single pixel said "duplicated" by appearing in several places.
+</div>
+<div class="card note">
+<div class="k">The occupancy counter</div>
+One register read in a busy loop showed the FIFO losing bytes under load. That turned "the FPGA
+is different" into "the simulation was idle".
+</div>
+<div class="card warn">
+<div class="k">An idle simulation proves an idle chip</div>
+Two pixel-exact simulations and a clean build at a lower clock were all consistent with the real
+fault. The one that typed a command found it in frame 4.
+</div>
+
+<footer>PRISM verification log &middot; from the bench logs of 11 to 13 December 2026; the next day on this board is <a href="2026-12-20-ethernet-real-line.html">Link up</a>.</footer>
+</div>
+</body>
+</html>

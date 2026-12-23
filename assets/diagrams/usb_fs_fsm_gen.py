@@ -24,10 +24,12 @@ d.box("SYNC",    1, 0, ["SYNC", "1, 2"])
 d.box("PID",     2, 0, ["PID", "3", "else: IGNORE"])
 d.box("PID2",    3, 0, ["PID2", "4"])
 d.box("TOK_PID", 4, 0, ["TOK_PID", "5", "flags IN,SOF"])
+d.box("TOK1I",   5, 0, ["TOK1I", "15, 16"])
 d.arrow("IDLE", "SYNC", "busy")
 d.arrow("SYNC", "PID", "byte")
 d.arrow("PID", "PID2", "not data")
 d.arrow("PID2", "TOK_PID", "token")
+d.arrow("TOK_PID", "TOK1I", "IN")
 # PID2 -> SYNC: the byte was the sync, over the top of the row
 d.edge(["PID2.top", "y:PID2.top-2", "x:SYNC.cx", "SYNC.top"],
        label=("sync", "x:PID.cx-2", "y:PID.top-1"))
@@ -35,14 +37,11 @@ d.edge(["PID2.top", "y:PID2.top-2", "x:SYNC.cx", "SYNC.top"],
 # ---- row B: token byte 1
 d.box("TOK1",      1, 1, ["TOK1", "12, 13", "SOF: IGNORE"])
 d.box("TOK1_CHK",  2, 1, ["TOK1_CHK", "14", "else: IGNORE"])
-d.box("TOK1I",     3, 1, ["TOK1I", "15, 16"])
 d.box("TOK1I_CHK", 4, 1, ["TOK1I_CHK", "17", "else: IGNORE"])
 d.arrow("TOK1", "TOK1_CHK", "byte")
-d.arrow("TOK1I", "TOK1I_CHK", "byte")
-# TOK_PID -> TOK1I (IN): out of the right side, round and down
-d.edge(["TOK_PID.right", "x:TOK_PID.right+3", "y:TOK1I.top-3", "x:TOK1I.cx", "TOK1I.top"],
-       label=("IN", "x:TOK_PID.right+5", "y:TOK_PID.cy+2"))
-# TOK_PID -> TOK1 (OUT / SETUP / SOF): straight down and left, under the IN line
+# TOK1I -> TOK1I_CHK (a byte): down from TOK1I, into TOK1I_CHK's right side
+d.edge(["TOK1I.bottom", "y:TOK1I_CHK.cy", "TOK1I_CHK.right"], label="byte")
+# TOK_PID -> TOK1 (OUT / SETUP / SOF): straight down and left
 d.edge(["TOK_PID.bottom", "y:TOK1.top-2", "x:TOK1.cx", "TOK1.top"],
        label=("OUT, SETUP, SOF", "x:PID.left+2", "y:TOK1.top-3"))
 
