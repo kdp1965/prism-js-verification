@@ -15,8 +15,8 @@
 
 <h1>Turning the bus around</h1>
 <div class="meta">
-  <span class="tag proto">USB host</span><span class="tag">full speed</span><span class="tag">FPGA bring-up</span><span class="tag">mass storage</span>
-  2026-12-21 to 2026-12-22
+  <span class="tag proto">USB host</span><span class="tag">full speed</span><span class="tag">FPGA bring-up</span><span class="tag">mass storage</span><span class="tag">HID</span><span class="tag">NuttX</span>
+  2026-12-21 to 2026-12-23
 </div>
 
 <p class="lede">
@@ -24,7 +24,9 @@ The device chroma's hardware front end recovers, unstuffs and shifts the bits of
 bus; it does not care who is the host. One extra pin function in the RTL, a 24-state chroma that
 sends what it is given and collects the answer, and about 600 lines of C later, the same tile
 enumerates an FTDI serial cable, loops data through it, and reads the boot sector of a 16 GB
-thumb drive. Two firmware lessons and two false alarms along the way.
+thumb drive. Two firmware lessons and two false alarms along the way. A day later the same
+chroma sits under NuttX's USB host stack and a keyboard-and-mouse dongle drives the chip's own
+TUI, after a bug in the host stack's HID classes that a three-interface device brings out.
 </p>
 
 <h2>What a host needs that a device does not</h2>
@@ -156,6 +158,59 @@ few minutes later, drive attached, was perfect, and every reload since has verif
 tempting theory was two correlated events, and the next experiment broke the correlation.
 </div>
 
+<h2>A keyboard and a mouse, through NuttX</h2>
+<p>
+The bare-metal firmware proved the chroma; the next step was to put a real operating system's host
+stack on it. NuttX has one: a class driver per device type (HID keyboard, HID mouse, mass storage,
+hubs) on top of a host controller driver interface of a dozen calls: endpoint allocation, control
+in and out, transfer, cancel, and a connection object the stack waits on for attach and detach.
+The host controller driver for the chroma is about 1200 lines: a transfer is a token, data and CRC
+written to FIFO B, the engine started, the answer read out of FIFO A, with the retries, toggles
+and time-outs the bare-metal code had already worked out.
+</p>
+<p>
+One piece could not stay in C. A full-speed device wants a start-of-frame token every millisecond
+and the tick is 10 ms. Polling a keyboard without SOFs gave 4833 time-outs against 4598 NAKs in
+12 600 transactions; the device was falling asleep between polls. The fast interrupt handler, the
+one that serves the UART ring, now splits each tick into ten 1 ms steps with the machine timer
+and sends the frame token from a table whenever the engine is idle: 222 time-outs in 524 000.
+Two chip facts came out of that handler. The machine timer counts at 1 MHz, not the clock over
+64 as the port assumed, so every configuration's tick had been 6.7 % fast. And its compare
+register lives at 0xffffff04, which the assembler reaches as an offset from the zero register;
+the <code>lui</code> form that looks equivalent read 0xffffef04 and the first image stormed on
+the timer before printing a byte.
+</p>
+<p>
+The dongle enumerated on the first boot: "full-speed device attached", address 1, a keyboard
+and a mouse device node. Keys typed into the TUI's command line at once. The mouse did nothing.
+</p>
+<div class="card warn">
+<div class="k">Three interfaces, one descriptor, two parsers that did not look</div>
+<code>hexdump /dev/mouse0</code> printed nothing in 40 s of motion, with no error anywhere. The
+host controller driver's counters were per device, so the first change was per-endpoint counts
+and a dump of the first report each endpoint delivers. They showed the keyboard class and the
+mouse class both allocating endpoint 1. The enumerator binds one class per interface of a
+"class per interface" device, but hands every class the whole configuration descriptor, and
+neither HID class driver checked the interface fields: each took the first interrupt IN
+endpoint it met, the keyboard's. The first fix, skipping boot interfaces of the other protocol,
+moved the mouse class to endpoint 2 and the counters said 1018 NAKs, 0 data in ten seconds: the
+dongle has three interfaces, a boot keyboard on endpoint 1, a non-boot HID interface for media
+keys on endpoint 2, and the boot mouse on endpoint 3. A dump of the configuration descriptor from
+the controller settled it. The classes are only ever bound for a boot interface of their own
+protocol, so that is now the only interface the parsers accept; the mouse class also selects the
+boot protocol as the keyboard class does. 670 mouse reports in the next 40 s, and the TUI drew
+its pointer trail and the three button indicators.
+</div>
+<div class="card note">
+<div class="k">Why the USB mouse tracks slower than the PS/2 one</div>
+The PS/2 driver feeds NuttX's mouse upper half, which queues reports. The HID mouse class is its
+own character driver with a single sample slot, and in relative mode each report overwrote the
+last, so every report that landed between two TUI polls lost the previous one's movement. The
+class now adds to an unread sample. It is still a little slower, with the controller's poll
+cadence (sleep one endpoint interval after a NAK, rounded to the tick) the next suspect. Left
+there: the aim was the chroma under a real host stack, and that is shown.
+</div>
+
 <h2>The numbers</h2>
 <table>
 <tr><th>run</th><th>device</th><th>transactions</th><th>NAKs</th><th>timeouts</th><th>result</th></tr>
@@ -163,6 +218,8 @@ tempting theory was two correlated events, and the next experiment broke the cor
 <tr><td>run 3</td><td>FTDI TTL232R-3V3</td><td class="num">157</td><td class="num">85</td><td class="num">0</td><td class="num ok">enumerated, configuration 1</td></tr>
 <tr><td>60 s soak</td><td>FTDI loopback</td><td class="num">62 555</td><td class="num">3265</td><td class="num">48</td><td class="num ok">59 / 59 lines, 12 bad CRCs repeated</td></tr>
 <tr><td>drive</td><td>16 GB mass storage</td><td class="num">438</td><td class="num">295</td><td class="num">2</td><td class="num ok">boot sector read, MBR valid</td></tr>
+<tr><td>NuttX, mouse class on interface 1</td><td>keyboard + mouse dongle</td><td class="num">5152</td><td class="num">2046</td><td class="num">3</td><td>keys typed; endpoint 2: 1018 NAKs, 0 data</td></tr>
+<tr><td>NuttX, interface 2</td><td>keyboard + mouse dongle</td><td class="num">&mdash;</td><td class="num">&mdash;</td><td class="num">&mdash;</td><td class="num ok">670 mouse reports in 40 s, pointer, buttons, keys in the TUI</td></tr>
 </table>
 
 <h2>What the instruments were each good for</h2>
@@ -177,13 +234,19 @@ is happy. The thumb drive adds 64-byte control packets and a class protocol with
 One line of counters every five seconds (transactions, SOFs, NAKs, timeouts, retries, bad CRCs,
 recoveries) told the difference between "slow" and "wrong" at a glance, and gave the 0.08 %.
 </div>
+<div class="card note">
+<div class="k">Per-endpoint counters and a descriptor dump</div>
+"No data and no error" is the hardest symptom. Counting data, NAKs and no-answers per endpoint
+turned it into "the wrong endpoint", and eight lines of configuration descriptor turned that into
+"the wrong interface". Both stay in the driver.
+</div>
 <div class="card warn">
 <div class="k">The listener</div>
 A pipeline between the serial port and the eye can die quietly. When the output stops, check the
 reader before the chip.
 </div>
 
-<footer>PRISM verification log &middot; from the bench logs of 21 and 22 December 2026; the hunt before this one is <a href="2026-12-21-usb-fs-48mhz.html">The token that went quiet</a>.</footer>
+<footer>PRISM verification log &middot; from the bench logs of 21 to 23 December 2026; the hunt before this one is <a href="2026-12-21-usb-fs-48mhz.html">The token that went quiet</a>.</footer>
 </div>
 </body>
 </html>
