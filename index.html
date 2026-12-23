@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRISM verification log</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="index.html">posts</a></nav>
+</header>
+
+<h1>Bringing up protocol engines, one bit at a time</h1>
+<p class="lede">
+Notes from the bench on PRISM, a programmable protocol engine for a Tiny Tapeout tile: what broke
+when each protocol met real hardware, which instrument saw it, and what changed. Logic analyser
+outside, state tracer inside, firmware in between.
+</p>
+
+<ul class="posts">
+  <li>
+    <div class="meta">2026-12-22 &middot; <span class="tag proto">USB host</span><span class="tag">FPGA</span><span class="tag">mass storage</span></div>
+    <h2><a href="posts/2026-12-22-usb-host.html">Turning the bus around</a></h2>
+    <p>One pin function in the RTL and 24 states turn the device chroma's front end into a host: an FTDI cable enumerated and looped back, a thumb drive's boot sector read, one CRC lesson and two false alarms.</p>
+  </li>
+  <li>
+    <div class="meta">2026-12-21 &middot; <span class="tag proto">USB full speed</span><span class="tag">FPGA</span><span class="tag">tracer</span></div>
+    <h2><a href="posts/2026-12-21-usb-fs-48mhz.html">The token that went quiet</a></h2>
+    <p>A device that NAKs 25 INs and ignores the 26th, a wire that looks perfect, six suspects, and a bit recoverer whose strobes were always right but not always on time.</p>
+  </li>
+  <li>
+    <div class="meta">2026-12-20 &middot; <span class="tag proto">USB device</span><span class="tag">FPGA</span><span class="tag">firmware</span></div>
+    <h2><a href="posts/2026-12-20-usb-device-races.html">Three races and a pull-up</a></h2>
+    <p>Low speed, then full speed, from the simulator to a Mac's device list in two days: three races between firmware writing a FIFO and a host that never waits, and the pull-up resistor that hid every reset.</p>
+  </li>
+  <li>
+    <div class="meta">2026-12-20 &middot; <span class="tag proto">Ethernet 10BASE-T</span><span class="tag">test board</span><span class="tag">NuttX</span></div>
+    <h2><a href="posts/2026-12-20-ethernet-real-line.html">Link up</a></h2>
+    <p>The test board's RJ45 into a LAN switch: a missing link-pulse timer, a comparator with a torn-off pin, a link detector made of the flash programmer, 41 of 41 frames with good CRC, and by evening a DHCP lease, ping and telnet under NuttX, with a video of the shell over the wire pinging Google and fetching a web page.</p>
+  </li>
+</ul>
+
+<footer>More to come: the CAN loopback, SpaceWire, the I2C slave on the sampler, JTAG, SWD, PS/2, VGA.</footer>
+</div>
+</body>
+</html>

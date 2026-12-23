@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Link up: 10BASE-T on a real switch</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="../index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="../index.html">posts</a></nav>
+</header>
+
+<h1>Link up</h1>
+<div class="meta">
+  <span class="tag proto">Ethernet 10BASE-T</span><span class="tag">test board</span><span class="tag">FPGA bring-up</span><span class="tag">NuttX</span>
+  2026-12-20
+</div>
+
+<p class="lede">
+Two chromas had passed every simulation for three months: a 16-state Manchester transmitter
+streaming from an SRAM FIFO, and a 4-state receiver behind a hardware bit recoverer, looped back
+through each other and through the two DMA engines. None of that says anything about a switch at
+the other end of a cable. This is the day the test board's RJ45 went into the LAN: one ripped pin,
+one missing timer, a link detector made of a flash programmer, and by the evening a DHCP lease,
+ping, telnet and a web page fetched by a 1,500-cell protocol engine.
+</p>
+
+<h2>What is on the board</h2>
+<p>
+PRISM has no PHY. The tile puts out TXD and TX_EN on two pins and takes Manchester back on one,
+so the test board carries the analogue end that a PHY would hide. Transmit: a 74ACT86 at 5 V makes
+TXD and its complement with matched delay, a 74ACT08 ANDs both with TX_EN, two gates in parallel
+per leg, 43 ohm into the jack's integrated 1:1 magnetics. The 5 V swing halved by the source
+termination is about 2.5 V on the line, inside the spec's 2.2 to 2.8 V, and with TX_EN low both
+legs sit low so the pair idles with no differential. Receive: two 49.9 ohm terminations into a
+fast comparator biased to mid-rail with about 150 mV of offset, so an idle pair reads a steady
+low, which is the level the simulation's encoder idles at. Its output goes to the <code>ui3</code>
+row of the jumper field, the pin the tests have always used. Six clocks per bit at the 60 MHz the
+chip runs when Ethernet is on; the link pulses come from the chroma itself, there is no DC feed
+through the magnetics.
+</p>
+<figure class="photo">
+  <div class="placeholder">photo: the test board on the Arty, RJ45 into the switch</div>
+  <figcaption>The hand-assembled test board. The 10BASE-T front end is the bottom-left corner: two SOIC-14
+  drivers, the comparator, the jack with magnetics inside.</figcaption>
+</figure>
+
+<h2>No link</h2>
+<p>
+First plug-in: the switch's port LED stayed dark, and all three Ethernet programs that existed
+could not have lit it. They were written for the simulator, where the peer is a Python decoder
+that does not care about link integrity, so they all left the second timer at zero. A 10BASE-T
+partner needs a normal link pulse every 16 ms or it declares the link down and ignores
+everything, frames included. The transmitter chroma had the pulse state since September, driven
+by timer 2's tick; nobody had ever set the tick.
+</p>
+<p>
+Two small programs fixed the bench rather than the design. <code>ethwire</code> is the TX DMA
+set-up from the simulation tests plus timer 2 at 16 ms, then one 60-byte broadcast a second:
+destination all ones, source <code>02:00:00:00:00:EE</code>, EtherType <code>0x88B5</code>,
+"PRISM" and a counter, "wire N" on the debug UART per frame. <code>ethsniff</code> adds the receive
+side: the receiver chroma fractured on shard 0 with the recoverer on <code>ui3</code>, the flop
+FIFO into the RX DMA's ring of eight 2 KB slots in PSRAM, every landed frame printed with its
+length, CRC verdict, addresses and type, a summary every five seconds and a frame of our own every
+two.
+</p>
+
+<h2>The comparator that idled high</h2>
+<p>
+With link pulses going out, the port LED came on and the switch started talking back. The chip
+heard none of it. The comparator's output sat at 3.27 V with its inputs at 1.01 and 1.13 V, which
+is the right bias and the wrong output, and it toggled only on big negative swings. The part had
+survived an earlier rework of the bridge next to it, done under a 5x magnifier; under the
+microscope the non-inverting input pin was no longer attached to the package. It had been torn
+off and left lying in its solder. A replacement under the stereo microscope and the receive
+path was alive.
+</p>
+<div class="card warn">
+<div class="k">Rework lesson</div>
+A comparator whose output is stuck at V+ but still flips on large negative swings has an open
+input, not a bad bias network. Check the pins before the resistors, and do SOT-23 rework under
+the microscope, not the magnifier.
+</div>
+
+<h2>A link detector made of the flash programmer</h2>
+<p>
+There was no oscilloscope on the bench that day, and the question was whether the switch was
+sending anything at all. The bridge that programs the chip's flash can also stream the state of
+the chip's pins at 100 us intervals. With the chip held in reset so its own outputs are static,
+every change on the receive pin is the partner's doing. Counting changes gave the whole link
+negotiation without a probe: the partner's pulses while linked, then when our pulses stopped
+about 1.2 s of silence as it dropped the link, then fast-link-pulse bursts every 16 ms as it
+tried to auto-negotiate, then after about 5 s continuous 100 Mbit idle signalling as it gave up
+on a slow partner. The same counter, with our pulses running, showed it settling at 10 Mbit.
+</p>
+
+<h2>Both directions</h2>
+<p>
+<code>ethsniff</code> ran for 25 seconds on the LAN. Forty-one frames landed and all forty-one had
+a good CRC: the router's IPv4 and IPv6 multicasts, SSDP bursts of about 500 bytes, ARP, mDNS,
+234-byte broadcasts. Link pulses and negotiation bursts, which look like tiny frames to the
+chroma, were counted and never made ring entries. Two ring overflows during an SSDP burst while
+the UART was printing, which is the UART's fault. For the other direction, <code>tcpdump</code> on a
+Mac on the same network, filtering for the private EtherType, caught the board's frame 87 intact:
+the NIC had checked the FCS the chroma computed bit by bit as the frame went out.
+</p>
+<pre><code>rx len=342 crc=OK dst=01:00:5e:7f:ff:fa src=.. type=0800  45 00 01 48 ...   (SSDP)
+rx len=60  crc=OK dst=ff:ff:ff:ff:ff:ff src=.. type=0806  00 01 08 00 06 04 00 01 ...   (ARP)
+rx len=86  crc=OK dst=33:33:00:00:00:fb src=.. type=86dd  60 00 00 00 ...   (mDNS over IPv6)
+sniff 25 s: frames 41 good 41 bad 0 short 0 overflow 2</code></pre>
+<div class="card note">
+<div class="k">A clock lesson on the way</div>
+The first version of the one-second frame timer ran eight times slow. TinyQV's <code>rdcycle</code>
+counts instruction cycles, and the core takes eight clocks per instruction: a second is the clock
+rate divided by eight.
+</div>
+
+<h2>A network stack on top</h2>
+<p>
+A protocol engine that passes frames is a demo; one that holds an IP address is a device. The same
+afternoon the two chromas became <code>eth0</code> under NuttX: a 400-line driver that sets up the
+chromas the way <code>ethsniff</code> does, hands received frames to the stack from the RX DMA's
+interrupt, and for transmit copies the packet behind the preamble into a PSRAM slot, starts the TX
+DMA, toggles the transmitter and holds the buffer until the end-of-frame interrupt. Half duplex
+with no collision detection, which the stack tolerates the way it tolerates any lossy link.
+</p>
+<ul class="timeline">
+  <li class="dead"><span class="when">boot 1</span> <b>Silent before the shell.</b> The network upper
+  half keeps its quotas in <code>_Atomic</code> fields, and a plain store to one makes GCC emit a
+  <code>fence</code>, which the core does not implement. It restarts quietly. The check is
+  <code>objdump -d nuttx | grep -c fence</code> equal to zero.</li>
+  <li class="dead"><span class="when">boot 2</span> <b>Hangs registering the device.</b> Registering
+  from the architecture's early network init, inside <code>up_initialize()</code>, hangs before the
+  shell. Late init from the board bring-up works.</li>
+  <li class="found"><span class="when">boot 3</span> <b>A lease.</b> DHCP from the router in a few
+  seconds. Ping to the router 10 ms, which is one tick. Ping from a PC 6 to 10 ms, 0 % loss.
+  Telnet into the shell: <code>uname</code>, <code>free</code>, <code>ifconfig</code>.</li>
+  <li class="found"><span class="when">later</span> <b>The rest of a network.</b> DNS from the lease,
+  <code>wget</code> of a web page into a tmpfs, <code>grep</code> through it. A 300-ping flood at 0 %
+  loss with 41 telnet commands typed meanwhile. 215 KB of flash.</li>
+</ul>
+
+<h2>The stress test</h2>
+<p>
+Twenty-eight seconds of screen capture, taken from a Mac on the same LAN: a telnet session into
+the shell running on the chip, over the two chromas. <code>uname -a</code> for the build,
+<code>ping -c 4 google.com</code> through the router and out to the internet (20 to 30 ms, 0 % loss,
+resolved by the DNS server from the DHCP lease), <code>wget</code> of example.com into the tmpfs,
+and <code>cat /tmp/index.html</code> of what came back. Every byte on that screen crossed the
+10BASE-T front end twice, once as a keystroke in and once as output back, in frames the chromas
+built and checked bit by bit.
+</p>
+<figure>
+  <video controls preload="metadata" playsinline poster="../assets/videos/PRISM_TinyQV_Enet_poster.png">
+    <source src="../assets/videos/PRISM_TinyQV_Enet.mp4" type="video/mp4">
+    <source src="../assets/videos/PRISM_TinyQV_Enet.mov" type="video/quicktime">
+    Your browser does not play this video; the file is <a href="../assets/videos/PRISM_TinyQV_Enet.mp4">PRISM_TinyQV_Enet.mp4</a>.
+  </video>
+  <figcaption>telnet 192.168.1.247: NuttX 13.1.0 on TinyQV, eth0 on the PRISM Ethernet chromas. Ping to Google,
+  wget of example.com, the fetched page from /tmp. Recorded 2026-12-20.</figcaption>
+</figure>
+<pre><code>Connected to 192.168.1.247.
+NuttShell (NSH) NuttX-13.1.0
+nsh> uname -a
+NuttX  13.1.0 1e3c38bbaa-dirty Dec 20 2026 13:03:23 risc-v TinyQV janestreet-prism
+nsh> ping -c 4 google.com
+PING 142.251.34.78 56 bytes of data
+56 bytes from 142.251.34.78: icmp_seq=0 time=30.0 ms
+56 bytes from 142.251.34.78: icmp_seq=1 time=20.0 ms
+56 bytes from 142.251.34.78: icmp_seq=2 time=20.0 ms
+56 bytes from 142.251.34.78: icmp_seq=3 time=20.0 ms
+4 packets transmitted, 4 received, 0% packet loss, time 4060 ms
+rtt min/avg/max/mdev = 20.000/25.000/30.000/5.000 ms
+nsh> ls -l /tmp</code></pre>
+
+<h2>The numbers</h2>
+<table>
+<tr><th>test</th><th>what</th><th>result</th></tr>
+<tr><td>ethwire</td><td>link pulses every 16 ms, one broadcast a second</td><td class="num ok">link at 10 Mbit, frame 87 seen by tcpdump with a good FCS</td></tr>
+<tr><td>ethsniff, 25 s</td><td>LAN traffic into the RX DMA ring</td><td class="num ok">41 / 41 frames crc OK, 0 short entries, 2 ring overflows while printing</td></tr>
+<tr><td>link detector</td><td>partner's pulses counted through the bridge</td><td class="num">silence 1.2 s, FLP bursts at 16 ms, 100 Mbit idle after 5 s</td></tr>
+<tr><td>NuttX net</td><td>DHCP, ping, telnet, DNS, wget</td><td class="num ok">lease; 10 ms to the router, 25 ms to Google; 300 pings 0 % loss</td></tr>
+</table>
+
+<h2>What the instruments were each good for</h2>
+<div class="card note">
+<div class="k">The switch</div>
+A 10BASE-T partner is strict about the one thing the simulation never checked, link integrity,
+and silent about everything else. Its port LED was the first instrument and the only one that
+could say "no link pulses".
+</div>
+<div class="card note">
+<div class="k">The bridge as a sampler</div>
+Pin states at 100 us are far too slow to see a Manchester bit and exactly fast enough to count
+pulses. Hold the chip in reset first, or you are counting your own output.
+</div>
+<div class="card note">
+<div class="k">tcpdump</div>
+Another machine's NIC is a free FCS checker and the most convincing witness that a frame left
+the board.
+</div>
+<div class="card warn">
+<div class="k">The microscope</div>
+Some faults are mechanical. The electrical symptom pointed at the bias network; the pin was
+simply gone.
+</div>
+
+<h2>Left open</h2>
+<p>
+The jack's LEDs are unconnected on this board revision; a monostable for activity and link,
+retriggered by the receive pulses, is pencilled in for the next one. The receive ring uses the
+16-byte flop FIFO rather than the SRAM FIFO, because the RX DMA ends a frame when the FIFO runs
+empty and an SRAM FIFO would still hold a kilobyte when the next frame starts; a boundary mark
+from the chroma is the planned fix. Neither matters for a switch port at 10 Mbit.
+</p>
+
+<footer>PRISM verification log &middot; from the bench log of 20 December 2026. The USB work that
+followed the same evening is <a href="2026-12-20-usb-device-races.html">Three races and a pull-up</a>.</footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Three races and a pull-up: a USB device chroma meets a Mac</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="../index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="../index.html">posts</a></nav>
+</header>
+
+<h1>Three races and a pull-up</h1>
+<div class="meta">
+  <span class="tag proto">USB device</span><span class="tag">low speed</span><span class="tag">full speed</span><span class="tag">FPGA bring-up</span><span class="tag">firmware</span>
+  2026-12-20 to 2026-12-21
+</div>
+
+<p class="lede">
+Two USB device chromas, low speed and then full speed, from the simulator to a Mac's
+<code>ioreg</code> listing in two days. Every protocol-level thing the chromas leave to the CPU
+(addresses, toggles, descriptors, the whole of chapter 9) worked the first time, because the
+simulator had checked it. What did not work the first time was timing between the CPU and a
+host that never waits: three races between firmware writing a FIFO and a host reading it, and
+one pull-up resistor that hid every reset from the host. This post is about those.
+</p>
+
+<h2>The setup</h2>
+<p>
+The PRISM test board carries a USB connector behind 74LVC126 buffers: D+ and D&minus; are two
+PRISM outputs plus an output-enable, and the same two lines come back on two inputs. The chroma
+drives the bus only while its OE pin is high. The pull-up that tells the host "a device is here"
+is a resistor on the board: 1.5 k on D&minus; for low speed, and for full speed the pull-up has to
+move to D+. No rework was needed for that: the SPI target's IO3 pull-up (R50, 10 k to 1.5 k)
+sits on the J13 header next to the USB D+ row, and two jumpers put it where it belongs.
+</p>
+<p>
+The host is a Mac through a USB-C adapter's hub. The firmware is TinyQV's: first a bare
+program (<code>usbdev</code>, later <code>usbdev_fs</code>) that serves the control transfers and
+prints every SETUP on the debug UART, then NuttX with a serial driver over the bus. The
+simulator ran every scenario first: cocotb, a Python host model on the wire, 40 clocks per bit
+for low speed and 5 (or 4) for full.
+</p>
+
+<h2>Low speed, 1.5 Mbit/s: a chroma with no address and no STALL</h2>
+<p>
+The low-speed chroma is an evaluation version. At 40 clocks per bit it spends a state per bit on
+NRZI, unstuffing and the CRCs, and has none left for an address match, token CRC-5 or STALL.
+The firmware shapes what the host sees. Two things it had to learn on the bench:
+</p>
+<ul class="timeline">
+  <li class="found"><span class="when">run 1</span> <b>Records arrive glued together.</b> FIFO A holds
+  whatever the chroma received, and a status-stage zero-length packet (two bytes, both zero) and
+  the next SETUP land within 20 us of each other. Splitting the FIFO's bytes into packets by their
+  CRC-16 was the only reliable seam.</li>
+  <li class="found"><span class="when">run 2</span> <b>Refill FIFO B only when OE is low.</b> The chroma
+  pops the last byte of a packet before that byte is on the wire; a firmware that refilled on
+  "FIFO empty" corrupted the tail of the packet in flight. "Empty and OE low" is the rule.</li>
+  <li class="found"><span class="when">every run</span> <b>Re-plug after every reload.</b> The chip resets
+  when the program is reloaded; the pull-up resistor does not. The host sees a device that never
+  went away and keeps its old address and its old opinion. Pulling the cable is a reset the host
+  can see. The hub's transaction translator, as a bonus, forwarded only this device's traffic, so
+  the missing address match never mattered there.</li>
+</ul>
+<p>
+With those three, the Mac listed "PRISM USB LS device", "Tiny Tapeout", serial 0001, address 4,
+configuration 1. The same evening NuttX's shell ran over it on vendor requests (GET up to 64
+bytes out, SET up to 7 bytes in: a longer SET's 8-byte packets were taken for SETUPs), 801 bytes of
+<code>help</code> in 103 ms, 7.8 KB/s. A real CDC ACM port is impossible at low speed; it would
+need full speed.
+</p>
+
+<h2>Full speed, 12 Mbit/s: the bit level moves into the RTL</h2>
+<p>
+Five clocks per bit at 60 MHz leaves no room for a state per bit, so the Manchester recoverer of
+the Ethernet receiver gained an NRZI mode and a sibling transmitter (CFG3 bits 30 and 31). The
+hardware recovers, unstuffs and shifts the bits and runs the CRC; the chroma sees bytes, and with
+the states that frees it has an address match, two endpoints, the CRC-16 check and ACK / NAK.
+<code>test_usb_fs_device</code> passed with the host model at 5.0, 4.85 and 5.15 clocks per bit.
+The board had the pull-up moved by lunchtime.
+</p>
+
+<h3>Race 1: the descriptor that went out half written</h3>
+<p>
+First build on the board: SET_ADDRESS and GET_DESCRIPTOR arrived and were ACKed, then silence.
+macOS does not log a device that sends a short descriptor; it just stops talking to the port.
+The chroma answers an IN from FIFO B the moment it finds the FIFO non-empty with a matching tag.
+A full-speed host retries a NAKed IN within tens of microseconds, and the CPU takes longer than
+that to write an 18-byte packet one register write at a time. So the IN caught FIFO B half
+written and the descriptor went out truncated. Fix in the firmware: tag the packet "for the
+odd endpoint" (COMPARE 0) while writing it and "for endpoint 0" (0xFF) when it is complete; the
+chroma NAKs in between. Simulated first, with a new test phase for the host's status-stage OUT and
+the gated queue. Then a clean enumeration: "PRISM USB FS device" at full speed, 416 SETUPs, no bad
+records, 200 GETs and 200 SETs without a failure. With endpoint 0 at 64 bytes on shard 1's SRAM
+FIFO a GET takes 0.83 ms and a 63-byte SET 2.4 ms, against 3.8 and 2.9 ms with 8-byte packets.
+</p>
+
+<h3>Race 2: a SETUP flushes a packet in flight</h3>
+<p>
+NuttX next, as a CDC ACM port: the Mac creates <code>/dev/cu.usbmodem*</code> and the shell
+answers on it. Sometimes. A trace of the driver on the UART (one tag per SETUP, record and queued
+packet) showed a bulk packet on endpoint 1 truncated while a control transfer was waiting on the
+CPU. The host interleaves bulk INs with the control transfer; the driver's SETUP handler flushed
+FIFO B to make room for the control answer, and the flush took the rest of a bulk packet the chroma
+was sending: 10 of 43 bytes had left the FIFO, the transmitter stopped, the remaining 33 were gone.
+</p>
+
+<h3>Race 3: the other endpoint takes the half-written packet</h3>
+<p>
+The "odd endpoint" tag protects endpoint 0 from a half-written packet but not endpoint 1 from one
+tagged odd, and the host polls both. The driver answered both races with one guard: park the
+odd-endpoint address match (count2) at 0xFF around every FIFO B write and flush, wait for the
+transmitter to go idle, restore the address after. A token that matches nothing is ignored, so
+nothing could be sent half written.
+</p>
+<div class="card warn">
+<div class="k">The guard was itself a bug</div>
+An ignored IN is not a NAK. To the host it is a transaction error, and three in a row halt the
+pipe for good. During a 66-byte write, with the host polling every 9 us, three in a row is routine.
+That is the stall the shell showed after a line or two of <code>ps</code>, and the hunt for it is the
+second half of <a href="2026-12-21-usb-fs-48mhz.html">The token that went quiet</a>. The lasting fix
+moved the decision into the chroma: the IN state gained a "packet ready" input on the host's bit 0
+and NAKs until the firmware sets it after the tag. Every token to the device is answered; nothing
+goes out half written; the guard is gone.
+</div>
+
+<h2>The pull-up, again</h2>
+<p>
+At full speed the resistor hides more than reloads. A device that keeps its pull-up through a
+chip reset keeps its address on the host's side too, so a re-plugged cable without a real bus
+reset left the driver answering to an address the host had forgotten. The driver now detects a bus
+reset itself: three consecutive polls of SE0 on the line inputs. From the bench side,
+<code>dev.reset()</code> through pyusb is a hands-free re-plug, and macOS re-enumerates on its own
+once a device stops answering after a flash reload. One more thing that looked like a device bug
+and was not: pyserial's <code>open()</code> flushes the input after raising DTR, so the greeting
+the host fetched at DTR never reaches the test script.
+</p>
+
+<h2>The races, in one table</h2>
+<table>
+<tr><th>race</th><th>symptom</th><th>seen with</th><th>fix</th><th>bench test</th></tr>
+<tr><td>LS records glued</td><td>status ZLP + SETUP in one read</td><td>UART print per SETUP</td><td>split by CRC-16</td><td>host model's back-to-back ZLP / SETUP</td></tr>
+<tr><td>LS refill on empty</td><td>last byte of a packet corrupted</td><td>pyusb probe, 50 SETs</td><td>refill only with OE low</td><td>—</td></tr>
+<tr><td>FS half-written IN</td><td>truncated descriptor, port dead</td><td>UART log, host silent</td><td>tag odd while writing</td><td><code>test_usb_fs_device</code> gated-queue phase</td></tr>
+<tr><td>FS SETUP flush</td><td>bulk packet cut at byte 10 of 43</td><td>driver trace tags</td><td>guard, later the ready bit</td><td>polling-storm writer</td></tr>
+<tr><td>FS other-endpoint tag</td><td>half-written packet on EP1</td><td>driver trace tags</td><td>guard, later the ready bit</td><td>half-written packet expects NAK on both parities</td></tr>
+<tr><td>the guard</td><td>shell stalls, pipe halted</td><td>stall dump + Saleae decode</td><td class="ok">ready bit in the chroma</td><td>same test, fails on the old chroma</td></tr>
+</table>
+
+<h2>What the instruments were each good for</h2>
+<div class="card note">
+<div class="k">The Mac</div>
+<code>ioreg -p IOUSB -l -w0</code> is the whole truth about what the host accepted; <code>system_profiler</code>
+printed nothing from the sandbox. The kernel log names the endpoint of a transaction error but not why.
+</div>
+<div class="card note">
+<div class="k">UART tags</div>
+One short tag per event, buffered in RAM and written out in quiet moments, found races 2 and 3.
+A 350 us print inside the race would have hidden them, or made new ones.
+</div>
+<div class="card note">
+<div class="k">The simulator, after the fact</div>
+Each race became a test phase once it was understood: a gated queue, a polling-storm writer, a
+half-written packet that must be NAKed on both parities. None of them was in the suite before the
+bench found the race; all of them fail on the code that had it.
+</div>
+
+<footer>PRISM verification log &middot; dates and numbers from the bench logs of 20 and 21 December 2026.</footer>
+</div>
+</body>
+</html>

@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The token that went quiet: USB full speed on PRISM at 48 MHz</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="../index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="../index.html">posts</a></nav>
+</header>
+
+<h1>The token that went quiet</h1>
+<div class="meta">
+  <span class="tag proto">USB full speed</span><span class="tag">FPGA bring-up</span><span class="tag">built-in trace</span><span class="tag">Saleae</span>
+  2026-12-20 to 2026-12-21
+</div>
+
+<p class="lede">
+A USB full speed device chroma that enumerates cleanly on the Mac at 60 MHz, moved to a
+48 MHz FPGA build for timing reasons, answers 25 IN tokens with NAK and then falls silent
+on the 26th. The host retries twice, gives up, resets the bus. The wire looks perfect. This
+is the story of finding out which of six suspects did it, with a logic analyser outside the
+chip, a tracer inside it, and a simulator that had been telling the truth to a question nobody
+asked.
+</p>
+
+<h2>The setup</h2>
+<p>
+PRISM is a programmable protocol engine: a 32-state LUT-driven state machine per shard
+("chroma" is what we call one loaded protocol program) with a datapath of shifters, counters,
+CRC, FIFOs and, for this protocol, an NRZI bit recoverer and transmitter in RTL. It lives as a
+peripheral of a TinyQV RISC-V core on a Tiny Tapeout tile. Before silicon, the whole tile runs on
+a Digilent Arty A7-35T, with the Tiny Tapeout PMOD pinout brought out on the board's PMOD
+connectors and a USB connector wired to two input pins (D+ and D- receive) and three output pins
+(D+, D- and output enable for transmit).
+</p>
+
+<figure class="photo">
+  <div class="placeholder">photo: bench overview (Arty A7, PMOD breakout, Saleae, USB cable to the Mac) &mdash; coming</div>
+  <figcaption>The bench. Photos to follow.</figcaption>
+</figure>
+
+<table>
+<tr><th>item</th><th>value</th></tr>
+<tr><td>FPGA</td><td>Arty A7-35T, 88.6 % of the LUTs used, 48 MHz system clock (4 clocks per USB bit)</td></tr>
+<tr><td>firmware</td><td>NuttX on TinyQV, CDC ACM serial over the chroma, the trace prints on the console UART</td></tr>
+<tr><td>host</td><td>macOS, XHCI, re-plug the cable for every attempt (the device's pull-up hides a firmware reload from the host)</td></tr>
+<tr><td>outside instrument</td><td>Saleae Logic 8 at 100 MS/s on D+/D- transmit, output enable, D+/D- receive, plus two spare output pins</td></tr>
+<tr><td>inside instrument</td><td>the PRISM tracer: 1024 entries into an SRAM, one per clock: state index, the six LUT input mux values, match and exec bits; trigger now / on a state / on an input edge</td></tr>
+</table>
+
+<h2>The symptom</h2>
+<p>
+Enumeration dies at SET_ADDRESS. The SETUP token and its DATA0 are ACKed and land in FIFO A
+for the CPU. The host then polls the status stage with IN tokens every 2.3 us. The device NAKs
+each one, correctly: the firmware has not queued the zero-length status packet yet. Then, after
+somewhere between 3 and 52 NAKs (typically about 25, about 200 us), one IN gets no answer at all.
+The host retries it after 12.8 us, twice, gets nothing, and resets the bus a second later.
+</p>
+
+<figure>
+<img src="../assets/usb_fs_silence.svg" alt="Saleae capture: NAK, then an unanswered IN token and its unanswered retry">
+<figcaption>Saleae capture at the moment of failure: our NAK to the previous IN on the left, then an IN token identical to every one before it, and no output enable from the device. The host's retry at +12.8 us gets nothing either. Rendered from the raw capture.</figcaption>
+</figure>
+
+<p>
+At 60 MHz the same RTL, the same chroma and the same firmware enumerate and run a serial console.
+Only the clock changed. The 48 MHz bitstream meets Vivado timing with 0.023 ns to spare.
+</p>
+
+<h2>The six suspects</h2>
+
+<ul class="timeline">
+<li class="dead"><span class="when">suspect 1: FIFO B's empty flag</span>
+The chroma answers an IN from FIFO B when the LUT sees its "empty" input low. Early traces showed
+the LUT reading it high while the CPU read the FIFO as holding three bytes. The flop FIFO behaved
+exactly like the SRAM FIFO. A host-free self-test settled it: halt the chroma with the debugger,
+force state 9 with the debugger's new-state write, fire the tracer with trigger "now", and read
+what the muxes return with three bytes queued versus flushed. The input tracked the FIFO perfectly.
+The contradictory dumps had all been taken after a bus reset that the firmware itself handled by
+flushing FIFO B. Lesson: look for the reset marker before believing a dump.</li>
+
+<li class="dead"><span class="when">suspect 2: the state table</span>
+Read back the configuration memory word of the state in question at a debugger breakpoint and
+compared it with the compiler's table. Identical.</li>
+
+<li class="dead"><span class="when">suspect 3: the firmware's timing</span>
+A UART print costs 350 us at 115200 baud, so a firmware full of prints is a different machine.
+The prints were moved into a 3 KB RAM buffer that is written out only after 300 ms of bus silence,
+and a <code>rdcycle</code> stamp measured the real latency from reading the SETUP record to
+releasing the status packet: 420 us. The device goes quiet at about 200 us, before the firmware has
+written a single register. A second experiment made the firmware leave FIFO A alone for 5 ms after
+a packet arrived: the silence came at the same time. The CPU is out.</li>
+
+<li class="found"><span class="when">what the tracer saw</span>
+With the tracer triggered on an input edge and the dump decoded against the chroma's mux table,
+the failing IN appeared as a token whose PID nibble read <code>0101</code> (SOF) instead of
+<code>1001</code> (IN). The chroma took the SOF path and ignored it. On the wire the token was
+bit-identical to the twenty-five before it, at 10 ns resolution. Two adjacent bits flipped is the
+exact signature of one level sampled wrong in NRZI: a bit is "1" when the line did not change since
+the last sample, so one bad sample corrupts the bit before and the bit after.</li>
+
+<li class="found"><span class="when">why the retries die too</span>
+Reading the chroma source with that in hand: a token mis-read as SETUP or OUT to address 0 passes
+the address check and parks the chroma in the state that waits for the DATA packet. That state has
+no "line went idle" exit, so the next IN is swallowed as a bogus DATA packet and the host's three
+tries are gone. A single sampling error becomes a dead device until the bus reset.</li>
+
+<li class="dead"><span class="when">suspect 4: double-edge sampling</span>
+The recoverer samples D+ on both clock edges through two synchroniser chains. A one-line firmware
+change switched it to single-edge sampling with a two-clock half bit. Same statistics on the
+board. Not it.</li>
+
+<li class="dead"><span class="when">suspect 5: a glitch on the D+ edge (fixed anyway)</span>
+The NRZI recoverer re-zeroed its bit phase on every edge. A second threshold crossing on a slow or
+ringing edge, one or two clocks after the real one, would move the sample point onto the next
+transition; at 48 MHz the margin is exactly two clocks, at 60 MHz the same slip still fits. A
+bench (<code>mrxsim/tb2.v</code>) replaying the captured token with one injected re-crossing
+reproduced the flipped bits in 229 of 780 cases. Edge blanking (an edge may re-time the phase only
+three quarters of a bit after the last accepted one, as the Manchester path already did) brought
+that to 0 for any glitch up to 40 ns after the edge. The regression suite passed, Vivado routed
+after two placer directives, the board was re-plugged: same failure statistics. A real weakness,
+and the fix stays, but it is not what happens on this board.</li>
+
+<li class="found"><span class="when">suspect 6: what does the recoverer actually see?</span>
+The next build put the recoverer's own view on the two unused output pins: the synchronised D+ it
+samples and its bit-sample strobe. (First capture: both pins flat. TinyQV routes each output pin
+from a selected peripheral and the firmware had only claimed pins 2 to 4 for the PRISM. Second
+capture: still flat, the override sat above the define it depended on. Third capture: signal.)
+Answered tokens: one strobe per bit, 83 ns apart. The unanswered ones: strobes in pairs, 60 ns
+then 110 ns, on every bit with an edge. Same wire, same synchronised line, different strobes.</li>
+
+<li class="found"><span class="when">the simulator, asked the right question</span>
+The recoverer bench had been run across every input phase and had always decoded the bits
+correctly. It had never been asked about strobe <em>spacing</em>. Asked, it showed the same 3-and-5
+clock alternation at half of all phases when the edge times carried the capture's 10 ns jitter,
+and none with perfect edges. The recoverer samples D+ on both clock edges and resets its bit phase
+on whichever half of the clock sees a transition first. When the host's transitions land near the
+falling clock edge, a rising D+ and a falling D+ (whose rise and fall times differ at the pin) are
+caught by different halves, and the sample strobes alternate one clock early and one clock late.
+Every value was still right. Only the timing had changed.</li>
+
+<li class="found"><span class="when">why timing alone is fatal at 48 MHz</span>
+The chroma works on bytes. When the shifter completes the PID byte it spends three states reading
+it: PID, PID2, TOK_PID, the last one deciding IN or SOF from comm bits 3 and 2. Its contract says
+"whatever it does with a byte must happen within the five clocks before the next bit shifts".
+At 60 MHz a bit is 5 clocks and the jitter makes it 4 or 6. At 48 MHz a bit is 4 clocks and the
+jitter makes it 3 or 5. A 3-clock gap shifts the next bit into comm one clock before TOK_PID reads
+it, so comm3 and comm2 hold PID bits 4 and 3. For the IN PID (0x69) those are 0 and 1, the SOF
+pattern. That is exactly what the tracer had recorded. The retries die because the mis-read
+token also derails the state machine into waiting for a DATA packet that never comes.</li>
+
+<li class="found"><span class="when">the fix, and the test that proves it</span>
+The recoverer now guarantees a minimum strobe spacing of one bit: a sample that would strobe a
+clock early is held one clock, and the late one after it closes the gap. Values and sample
+instants are unchanged; only the strobe timing is smoothed. A new cocotb test runs the device at
+4 clocks per bit with the host model placing D+ rises 1 ns before the falling clock edge and
+falls 1 ns after it. On the old recoverer it fails at the first IN token with no NAK, the board's
+symptom. On the fixed one it passes, and so do the 5-clock USB test and the Ethernet receiver that
+shares the recoverer. <span class="ok">Board confirmed, 21 December, afternoon:</span> the fixed 48 MHz bitstream
+(AltSpreadLogic_medium, worst setup slack +0.081 ns) enumerates on the first plug: the Mac shows
+<code>PRISM USB console (full speed)</code>, <code>/dev/cu.usbmodem00011</code> appears and the NuttX
+shell answers over it. The tracer shows the whole control transfer completing where the old build
+went quiet.</li>
+
+<li class="found"><span class="when">a detour worth writing down</span>
+The first afternoon attempts at a different bench failed for a reason that had nothing to do with
+USB: the board is re-programmed over JTAG, but the chip only boots after the bridge has put the
+QSPI Pmod into the state TinyQV expects (both PSRAMs in QPI mode, the flash in continuous quad
+read, the latency strap). The flashing script does that after it writes the flash; a bare
+re-program does not. For two hours the host saw a pull-up, sent its resets and SETUPs, and the
+device never drove the bus once, which the Saleae made obvious: eight seconds of host traffic and
+zero transitions on the output enable. Lesson: after every re-program, run the setup, and read the
+instrument before theorising.</li>
+
+<li class="found"><span class="when">60 MHz: what assurance, exactly?</span>
+The chip runs at 60 MHz and the fix had only been seen at 48. Two answers. In simulation, the
+48 MHz test was generalised into a phase sweep: 32 points per bit length, the host's D+ rising
+and falling edges stepped through every nanosecond of the clock period. The new recoverer passes
+all 32 at 5 clocks per bit and all 32 at 4. The old one passes all 32 at 5 and fails 4 of 32 at 4,
+exactly the phases where an edge straddles a clock edge: the sweep reproduces the board failure
+and shows the fix is a no-op at 60 MHz, where the natural worst case is a 4/6 pair against a
+5-clock budget. On the board, the 60 MHz bitstream (it misses slow-corner timing by 2.6 ns on the
+SRAM FIFO paths, but the bench is at room temperature) enumerates on the first plug and the shell
+answers. Its strobe histogram at 250 MS/s: the mode at 80 to 88 ns, the five-clock bit, 4/6-clock
+pairs for about 8 % of the 3.2 million intervals, and 17 intervals in the three-clock bin. No CFG
+bit is needed to tell the chip its clock: every clock-dependent constant is derived in firmware
+from one Kconfig value.</li>
+
+<li class="found"><span class="when">the second silence was not the recoverer</span>
+With enumeration solid, the shell over the CDC port stopped after one or two lines of
+<code>ps</code> and never recovered. It looked like the first bug again. It was not: a stall dump
+added to the driver (chroma state, FIFO counts, address and tag registers, printed once a bulk
+packet had waited 50 ms) showed the chroma idle in its first state with the next 66-byte packet
+complete in FIFO B. The bus capture, decoded at the EOPs with an edge-based NRZI decoder, showed
+the host NAKed 7600 times in 220 ms, then three IN tokens six microseconds apart with no answer,
+then no bulk IN ever again. The cause was in the driver: while writing a packet into FIFO B it
+parked the odd-endpoint address match at 0xFF so the chroma could not send a half-written packet.
+A token that matches neither address is ignored, and an ignored IN is a transaction error to the
+host. Three in a row during one 66-byte write, which the host polls every 9 microseconds, and the
+pipe is halted for good. The same mechanism had been logging transaction errors on the
+notification endpoint during control transfers. The fix is one chroma row: the IN decision gains
+a "packet ready" input on the host's input bit, taking the place of endpoint bit 3 (the device
+has three endpoints; 8 to 15 now alias 0 to 7), and NAKs until the firmware sets it after the
+tag. Every token to the device is answered. The bench test for a half-written packet now expects
+NAKs for both endpoint parities with the tag already set, and fails on the old chroma at exactly
+that point. On the board at 60 MHz: <code>ps</code>, <code>help</code>, <code>uname</code>,
+<code>free</code>, <code>ls /proc</code> and <code>ps</code> twice more, 2250 bytes, all
+complete.</li>
+</ul>
+
+<h2>The numbers</h2>
+<table>
+<tr><th>run</th><th>recoverer</th><th>firmware</th><th>NAKs before silence (per attempt)</th></tr>
+<tr><td>cap9</td><td>double-edge</td><td>prints off</td><td class="num">22, 9, 33, 27, 12, 3, 8, 32</td></tr>
+<tr><td>cap12</td><td>double-edge</td><td>buffered prints</td><td class="num">31, 24, 7, 52, 19, 18</td></tr>
+<tr><td>cap13</td><td>single-edge</td><td>buffered prints</td><td class="num">5, 21, 19, 20, 30</td></tr>
+<tr><td>cap15</td><td>double-edge + edge blanking</td><td>buffered prints</td><td class="num">21, 10, 2, 22, 2, 32, 4, 3</td></tr>
+<tr><td>cap16</td><td>double-edge + edge blanking</td><td>FIFO A untouched for 5 ms</td><td class="num">29, 13, 32, 19, 23, 20, 30, 33</td></tr>
+<tr><td>cap26</td><td>double-edge + minimum strobe spacing</td><td>buffered prints</td><td class="num ok">enumerated on the first plug; no silence</td></tr>
+<tr><td>cap30</td><td>same, 60 MHz bitstream</td><td>60 MHz constants</td><td class="num ok">enumerated on the first plug; shell answers</td></tr>
+<tr><td>cap29 / cap31</td><td>same, 48 then 60 MHz</td><td>FIFO B guard / ready bit</td><td class="num">shell stalls after 229 bytes (3 unanswered INs) / 2250 bytes complete</td></tr>
+</table>
+
+<p>One more look at the strobes themselves, from a 250 MS/s capture of the enumerated device while
+the host polled it. Of 31 880 strobe-to-strobe intervals, 24 fell in the 60 to 64 ns bin where a
+three-clock pair would land (0.08 %); in the failing build's capture that region held 5 % of the
+intervals. The main mode sits at 80 to 88 ns, the four-clock bit time. The rest of the spread
+(64 to 104 ns) is the instrument: the strobe pulse is one 48 MHz clock wide, 21 ns, and the Saleae
+sees it anywhere from 4 to 32 ns wide, so the detected rising edge wanders by about 15 ns either way.
+A pulse that short wants a stretcher before the probe, or a direct 2-clock-wide debug output.</p>
+<p class="muted">The distribution is roughly geometric: each token has a few percent chance of being the one. Nothing in the firmware, the FIFO or the sampling mode moved it.</p>
+
+<h2>Tracer excerpt</h2>
+<p>The decoded entries around the failing token (state, then the six mux inputs of that state). The second token's PID state reads comm3 = 0, comm2 = 1: a SOF, as far as the chroma can tell.</p>
+<pre><code>  414 +   1   3 PID        comm1=0
+  415 +   1   4 PID2       comm0=0                 (the sync byte)
+  416 +   1   1 SYNC_BITS  busy=1   sh_term=1
+  445 +   1   2 SYNC_BYTE  busy=1   sh_term=1
+  446 +   1   3 PID        comm1=0
+  447 +   1   4 PID2       comm0=1                 (a PID: a token)
+  448 +   1   5 TOK_PID    comm3=0 comm2=1         &lt;- IN would be comm3=1 comm2=0
+  449 +   1  12 TOK1_BITS  f0=1 busy=1             (SOF flag set: not ours)
+  450 +  22  28 IGNORE     busy=1
+  510 +   1  28 IGNORE     busy=0
+  511 + 417   0 IDLE       busy=0</code></pre>
+
+<h2>What the instruments were each good for</h2>
+<div class="card note">
+<div class="k">Saleae, outside</div>
+Proved the host's token was perfect and the device never drove the bus. Measured the host's
+timing (2.3 us between NAK and the next IN, 12.8 us retries). Could not say what the FPGA made
+of the token.
+</div>
+<div class="card note">
+<div class="k">Saleae, decoded</div>
+A 300 MB window of the stall, decoded packet by packet (split at the EOP, NRZI by edge interval,
+D+/D- skew glitches shorter than a bit ignored), turned "the port stops" into "three unanswered
+INs, then the host stops asking". The firmware's own stall dump said the device was ready and
+waiting; only the bus could say the host had given up.
+</div>
+<div class="card note">
+<div class="k">PRISM tracer, inside</div>
+Showed the chroma's decision path and the inputs it saw, cycle by cycle, including the one
+entry that turned "the device went deaf" into "one sampled level was wrong". Its 1024 clocks
+(21 us at 48 MHz) cover one token and its handshake, so each experiment catches one event per
+arm, and the arm point matters. A record-on-change mode (one entry per state change, dwell in
+the spare bits) is on the list: it would have covered the whole 25-token train in one shot.
+</div>
+<div class="card warn">
+<div class="k">Traps that cost hours</div>
+Dumps taken after a bus reset. UART prints that slow the firmware by three orders of magnitude.
+A bench sweep whose <code>grep</code> matched the wrong line and reported zero failures. An
+FPGA at 88 % that routes or does not depending on the placer directive.
+</div>
+
+<figure class="photo">
+  <div class="placeholder">photo: PMOD and USB connector close-up &mdash; coming</div>
+</figure>
+<figure class="photo">
+  <div class="placeholder">photo: Saleae probes on the PMOD pins &mdash; coming</div>
+</figure>
+
+<footer>PRISM verification log &middot; written during the debug, numbers from the captures and traces named in the text.</footer>
+</div>
+</body>
+</html>

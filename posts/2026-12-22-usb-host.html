@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Turning the bus around: a USB host on the same 24 states</title>
+<link rel="stylesheet" href="../style.css">
+</head>
+<body>
+<div class="wrap">
+<header class="site">
+  <a class="brand" href="../index.html">PRISM <span>/ verification log</span></a>
+  <nav><a href="../index.html">posts</a></nav>
+</header>
+
+<h1>Turning the bus around</h1>
+<div class="meta">
+  <span class="tag proto">USB host</span><span class="tag">full speed</span><span class="tag">FPGA bring-up</span><span class="tag">mass storage</span>
+  2026-12-21 to 2026-12-22
+</div>
+
+<p class="lede">
+The device chroma's hardware front end recovers, unstuffs and shifts the bits of anything on the
+bus; it does not care who is the host. One extra pin function in the RTL, a 24-state chroma that
+sends what it is given and collects the answer, and about 600 lines of C later, the same tile
+enumerates an FTDI serial cable, loops data through it, and reads the boot sector of a 16 GB
+thumb drive. Two firmware lessons and two false alarms along the way.
+</p>
+
+<h2>What a host needs that a device does not</h2>
+<p>
+A device waits; a host starts things. It has to hold the bus in SE0 for 10 ms to reset a device,
+send a token every transaction, send the data for OUT and SETUP behind the token, and wait a
+bounded time for an answer. Everything else it needs, the device chroma already had: the NRZI
+recoverer, the NRZI transmitter on timer 2, the CRC over the received bits, the two FIFOs.
+</p>
+<p>
+The one RTL addition is the forced SE0: while the chroma's output 1 is high the transmitter drives
+D+ and D&minus; low with the output enable on. The first version was combinational and synthesis
+died on a loop: "busy" fed the state machine's inputs and the new SE0 term fed "busy" from the
+state machine's output, in the same clock. Registered, it is one flop, and the chroma sees
+itself as busy during its own reset, which turned out to be exactly right for the state machine.
+</p>
+
+<h2>Dividing the work</h2>
+<p>
+The CPU builds every packet: the token with its CRC-5, the DATA packet with its CRC-16, the SOF
+every millisecond from <code>rdcycle</code>. The chroma is the packet engine. The CPU writes FIFO B
+with the token's three bytes, followed for OUT and SETUP by the DATA packet, writes one bit saying
+whether a DATA packet follows, and raises host bit 0. The chroma sends the token, counts its three
+bytes with count3, and if a DATA packet follows it stops the transmitter so the EOP goes out,
+idles one timer period and restarts the sync with the rest of the FIFO. When FIFO B is empty it
+waits for the device: 20 bit times, or a handshake PID, or a DATA packet. The answer lands in
+FIFO A. A DATA packet with a good CRC is ACKed by the chroma six bit times after the device's
+EOP and the interrupt follows the ACK; a bad one is delivered unACKed with the interrupt at once;
+no answer is an interrupt with FIFO A empty. Host bits 1 0 = 1 1 is "go, no answer" for the SOF,
+1 0 with the FIFO empty is the bus reset.
+</p>
+<p>
+Twenty-four states. Retries, toggles, addresses, descriptors, endpoints, the FTDI vendor requests
+and the SCSI commands are all in the C, where they are cheap and readable.
+</p>
+
+<h2>The simulator first, with the device model as the peer</h2>
+<p>
+The test suite already had a USB host model in Python. The bit level is symmetric, so the same
+model plays the device against the host chroma: it answers SETUPs with ACK, INs with DATA1, NAK
+or nothing, and lets the bench check what landed in FIFO A. Nine scenarios at 5 clocks per bit and
+again at 4: bus reset, SETUP with DATA0, IN answered and ACKed, IN NAKed, IN timed out with FIFO A
+empty and the chroma back in IDLE, a bad CRC delivered but not ACKed, a zero-length OUT, a SOF
+that must not interrupt, a SETUP to address 5 endpoint 1.
+</p>
+<div class="card note">
+<div class="k">Bench lesson</div>
+The model's receive has a 400-bit timeout. Arm it after the seventeen slow register writes that
+fill FIFO B and before the "go" write, not before both: the writes alone take over 2000 clocks and
+the first version of the test timed out on its own set-up.
+</div>
+
+<h2>The board, in four runs</h2>
+<ul class="timeline">
+  <li class="dead"><span class="when">run 1</span> <b>No device.</b> The test board jumpered for host
+  mode, the FTDI cable in, D+ and D&minus; both low. The USBH power jumper was off: a device
+  without VBUS has no pull-up to show.</li>
+  <li class="dead"><span class="when">run 2</span> <b>Attached, never answers.</b> Jumper on, D+ high,
+  SOFs at 1000 a second, four SETUPs each with no answer. The bitstream was the device build
+  without the SE0 hook, so the "bus reset" was 20 ms of nothing; an FTDI chip in the Powered state
+  does not answer a SETUP until it has seen a real reset. Expected, and a useful control: the
+  chroma's timeout path worked before anything else did.</li>
+  <li class="found"><span class="when">run 3</span> <b>Full enumeration.</b> The build with the hook
+  (60 MHz, placed with AltSpreadLogic_medium): 20 ms of SE0, then GET_DESCRIPTOR 8 bytes,
+  SET_ADDRESS 1, the 18-byte device descriptor (VID 0403 PID 6001), configuration with one vendor
+  interface and bulk endpoints 0x81 and 0x02 at 64 bytes, strings "FTDI", "TTL232R-3V3" and the
+  serial, SET_CONFIGURATION 1. 157 transactions, 85 of them NAKs while the cable thought, 0
+  timeouts.</li>
+  <li class="found"><span class="when">run 4</span> <b>Loopback.</b> The cable's TX wired to its RX.
+  Six FTDI SIO vendor requests set 115200 8N1 with no flow control, DTR and RTS on, 2 ms latency.
+  A line goes out on bulk OUT, comes back on bulk IN behind the two status bytes every FTDI IN
+  packet starts with. 18 of 19 lines matched.</li>
+</ul>
+
+<h3>The one that did not match</h3>
+<p>
+The mismatched line had lost its first three bytes. The firmware took whatever DATA packet the
+chroma delivered and flipped its toggle. But the chroma had delivered a packet with a bad CRC and,
+correctly, withheld the ACK; the device repeated the packet, and the firmware, its toggle already
+flipped, dropped the repeat as a duplicate. The fix is one check: verify the CRC-16 of every DATA
+packet taken from FIFO A, and treat a bad one as no packet. The chroma tells the CPU through the
+CRC register, which is not the residue when the packet was bad. A 60-second soak after the fix:
+59 of 59 lines, about 4 ms a round trip with three IN polls each, 12 bad packets caught and
+repeated, 48 no-answer timeouts retried, in 62 000 transactions. The retry rate of 0.08 % is a
+number for the write-up, not a bug to chase today.
+</p>
+
+<h2>A thumb drive</h2>
+<p>
+A 16 GB drive is a high-speed device, and a full-speed host never offers the chirp, so it falls back
+to full speed with a 64-byte endpoint 0, which exercises the SRAM FIFO path with full-size control
+packets. It enumerated as cleanly as the cable: class 08/06/50, bulk endpoints 0x01 and 0x82,
+"USB" / "Disk 2.0", 258 NAKs while it got its bearings. Then the bulk-only transport, which is a
+31-byte command block out, the data in, and a 13-byte status block in:
+</p>
+<pre><code>mass storage: max LUN 0
+TEST UNIT READY: ready
+INQUIRY: type 00 removable vendor "VendorCo" product "ProductCode     " rev "2.00"
+READ CAPACITY: 31129600 blocks of 512 bytes = 15200 MB
+READ(10) block 0: 512 bytes in 196 x 0.1 ms
+  bytes 0-31:  fa 33 c0 8e d0 bc 00 7c 8b f4 50 07 50 1f fb fc bf 00 06 b9 00 01 f2 a5 ea 1d 06 00 00 be be 07
+  signature 55 aa = boot sector OK
+  partition 1: type 0c active start LBA 64 size 31129536 blocks = 15199 MB
+MASS STORAGE OK</code></pre>
+<p>
+A master boot record with the classic relocation stub at byte 0, the 55 AA signature, and one
+FAT32 partition. 512 bytes in 19.6 ms including the command and status phases. A directory
+listing is the obvious next step and needs no new hardware.
+</p>
+
+<h2>Two false alarms</h2>
+<div class="card warn">
+<div class="k">The chip that "hung" after GET MAX LUN</div>
+Twice the debug output stopped at the same line, right before the first bulk command, and the
+drive then ignored three bus resets until it was re-plugged. An hour went into progress prints
+inside the retry loop. The chip had never stopped: the listener on the Mac side, a Python reader
+piped through <code>grep</code>, had died at that line both times, and the "hung" drive was a drive
+left configured and idle when the chip was restarted mid-session, which this one apparently
+treats as suspend and will not leave for a reset. Logging the raw UART to a file showed the whole
+sequence completing on the next try. The firmware kept one useful thing from the detour: it
+restarts its session when both lines stay low for 100 ms, so a re-plug needs no reload.
+</div>
+<div class="card warn">
+<div class="k">The flash that read back all FF</div>
+Three reloads in a row failed verification while the drive was attached and one succeeded with
+it unplugged, which looked like the drive's pull-up leaning on a shared QSPI line. A readback a
+few minutes later, drive attached, was perfect, and every reload since has verified. Filed as
+"happened once, right after a chip restart", not as a board fault. The evidence for the
+tempting theory was two correlated events, and the next experiment broke the correlation.
+</div>
+
+<h2>The numbers</h2>
+<table>
+<tr><th>run</th><th>device</th><th>transactions</th><th>NAKs</th><th>timeouts</th><th>result</th></tr>
+<tr><td>run 2, no SE0 hook</td><td>FTDI TTL232R-3V3</td><td class="num">24</td><td class="num">0</td><td class="num">4</td><td>SETUP unanswered: no reset, Powered state</td></tr>
+<tr><td>run 3</td><td>FTDI TTL232R-3V3</td><td class="num">157</td><td class="num">85</td><td class="num">0</td><td class="num ok">enumerated, configuration 1</td></tr>
+<tr><td>60 s soak</td><td>FTDI loopback</td><td class="num">62 555</td><td class="num">3265</td><td class="num">48</td><td class="num ok">59 / 59 lines, 12 bad CRCs repeated</td></tr>
+<tr><td>drive</td><td>16 GB mass storage</td><td class="num">438</td><td class="num">295</td><td class="num">2</td><td class="num ok">boot sector read, MBR valid</td></tr>
+</table>
+
+<h2>What the instruments were each good for</h2>
+<div class="card note">
+<div class="k">The device under test as the instrument</div>
+An FTDI cable is a protocol analyser of sorts: it enumerates only if every descriptor is right,
+loops back only if the bulk pipes and toggles are right, and its two status bytes say whether it
+is happy. The thumb drive adds 64-byte control packets and a class protocol with its own checks.
+</div>
+<div class="card note">
+<div class="k">Counters</div>
+One line of counters every five seconds (transactions, SOFs, NAKs, timeouts, retries, bad CRCs,
+recoveries) told the difference between "slow" and "wrong" at a glance, and gave the 0.08 %.
+</div>
+<div class="card warn">
+<div class="k">The listener</div>
+A pipeline between the serial port and the eye can die quietly. When the output stops, check the
+reader before the chip.
+</div>
+
+<footer>PRISM verification log &middot; from the bench logs of 21 and 22 December 2026; the hunt before this one is <a href="2026-12-21-usb-fs-48mhz.html">The token that went quiet</a>.</footer>
+</div>
+</body>
+</html>
